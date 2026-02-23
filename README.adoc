@@ -1,0 +1,181 @@
+= FIR Digital Filter Implementation on Pynq Z2
+:toc: left
+:toclevels: 3
+:sectnums:
+:imagesdir: ./images
+:icons: font
+:source-highlighter: pygments
+
+== Project Overview
+
+This project documentation was created for the *Embedded Hardware* and *Embedded Software* courses at *FIT ČVUT*.
+
+The goal of the project was to design and implement a FIR digital filter on the Pynq Z2 board in the audio range using sampling frequencies from 8000 Hz to 44100 Hz. A Vivado Verilog implementation was chosen with a custom FIR AXI Stream IP core. The filter coefficients were exported from MATLAB and stored in the design. The designed filters were tested and their output plotted inside Jupyter Notebook Python scripts using both generated signals and audio signals fed through the on-board Line In.
+
+=== System Architecture
+
+.Complete System Block Diagram
+image::block_scheme.png[System Block Diagram, 800]
+
+The implemented system processes both generated test signals and real-world audio signals through a comprehensive FPGA-based architecture:
+
+*Signal Processing Paths:*
+
+* *Generated Signals Path*: Test signals are generated in Jupyter Notebook on the Processing System (PS) and transferred to the FIR filter via AXI DMA for validation and characterization
+* *Audio Input Path*: Real-world audio signals are digitized by the on-board ADAU1761 audio codec and processed through the custom FIR IP core
+
+*System Components:*
+
+* *Processing System (PS)*: Zynq-7000 ARM Cortex-A9 processor running Jupyter Notebook for control and data analysis
+* *Custom FIR IP*: AXI Stream-based filter with reconfigurable coefficients stored in Block RAM
+* *AXI DMA*: High-throughput data transfer between PS and programmable logic
+* *Audio Codec Controller*: Interfaces with ADAU1761 codec via I²S protocol, stores audio samples in internal registers accessible via AXI-Lite
+* *BRAM Controller*: Manages dual-port Block RAM for coefficient storage
+* *AXI GPIO*: Provides reset signal for filter coefficient reloading
+* *PLL*: Generates clock signals for audio codec operation
+
+*Control and Communication:*
+
+* The PS configures the audio codec registers via I²C interface
+* Audio data flows from codec to controller via I²S (Inter-IC Sound) protocol
+* The PS reads digitized audio samples from the Audio Codec Controller's data registers via AXI-Lite memory-mapped interface
+* All components are interconnected through AXI Interconnect fabric for efficient data routing
+
+=== Vivado Block Design
+
+The actual implementation in Vivado is shown in the block design below. The filter consists of our custom IP, with coefficients stored in a dual-port BRAM that can be easily reconfigured during runtime through its BRAM controller. The GPIO block generates a signal pulse for resetting the filter before loading coefficients. The filter communicates with the Processing System (PS) via AXI-DMA with its interconnects. Finally, a 10 MHz clock signal for the audio codec is generated via a phase-locked loop (PLL) implemented in the Programmable Logic (PL).
+
+.Vivado Block Design Implementation
+image::block_design.PNG[Block Design, 800]
+
+== Introduction to FIR Filters
+
+FIR (Finite Impulse Response) filters are crucial components for digital signal processing in FPGA-based applications. The output of a FIR filter can be calculated by summing the product of the impulse response _h(i)_ and the input samples vector _x(n - i)_, for _i = 0, 1, ..., N - 1_. 
+
+The input-output (I/O) equation is given by:
+
+.Equation 1: FIR Filter Output Equation
+----
+y(n) = sum_{i=0}^{N-1} h(i) * x(n - i)
+----
+
+The typical structures of FIR filters are <<ref1>>:
+
+* Direct and transposed structures
+* Symmetric structures  
+* Distributed arithmetic based structures
+
+=== FPGA Implementation Considerations
+
+The most important goal of implementing an architecture using modern FPGAs is achieving *balanced logic utilization* and *efficiency*. Balanced logic utilization means efficiently distributing operations among LUTs, DSP slices, and Block RAMs (BRAMs) <<ref1>>.
+
+=== Chosen Architecture
+
+For the purposes of this project and implementing high-order filters to satisfy given audio filter specifications, a *hybrid approach* was chosen that combines:
+
+* *DA-like time-multiplexing* for resource reuse  
+* *FPGA-specific primitives* (LUT-SR, BRAM, DSP48A1) for optimization
+
+This hybrid approach strategically borrows advantages from distributed arithmetic (DA) approaches while avoiding their main limitations (exponential LUT growth in DA structures).
+
+== Repository Structure
+
+The repository is organized as follows:
+
+----
+Repository Root
+│
+├── README.adoc                         # This file - Main documentation
+│
+├── FIR/                                # Complete Vivado project
+│   ├── project_guide.adoc              # Guide to open and use the project
+│   └── notebooks/                      # Test scripts
+│       ├── fir_generated_signals_test.ipynb
+│       └── fir_audio_test.ipynb
+│
+├── Generated_Signals_Test/             # Generated signals test documentation
+│   └── generated_signals_test.adoc
+│
+├── Audio_Test/                         # Audio test documentation
+│   └── audio_test.adoc
+│
+└── Presentation.pptx                   # PowerPoint presentation
+----
+
+== Quick Start Guide
+
+=== Prerequisites
+
+Ensure you have the following installed and available:
+
+.Required Software and Versions
+[cols="1,1", options="header"]
+|===
+| Software | Version
+
+| AMD Vivado™ Design Suite
+| 2025.1
+
+| MATLAB
+| R2025a
+
+| Python
+| 3.13
+
+| Jupyter Notebook
+| Latest compatible version
+|===
+
+=== Step-by-Step Instructions
+
+. *Setup Vivado Project*
+** Copy the `FIR/` folder to your PC
+** Open the project in Vivado 2025.1
+** Synthesize and implement the design
+** Generate the bitstream
+
+. *Connect Pynq Z2 Board*
+** Connect the Pynq Z2 to a power source
+** Connect the board to your PC directly or through a router
+** Turn on the board
+
+. *Setup Jupyter Notebook*
+** Once the board is connected, open Jupyter Notebook in your web browser
+** Navigate to the notebook interface (typically at `http://pynq:9090` or `http://192.168.2.99:9090`)
+** Transfer the generated `.bit`, `.tcl`, and `.hwh` files from Vivado to the Jupyter Notebooks directory
+
+. *Run Tests*
+** Copy the test notebooks:
+*** link:Generated_Signals_Test/[Generated Signals Test] - `fir_generated_signals_test.ipynb`
+*** link:Audio_Test/[Audio Test] - `fir_audio_test.ipynb`
+** In each notebook, ensure the overlay path is correctly set:
++
+[source,python]
+----
+overlay = Overlay("/home/xilinx/jupyter_notebooks/your_bitstream_name.bit")
+----
+** Run the desired `.ipynb` notebook
+
+== Documentation Links
+
+For detailed information about specific aspects of the project, refer to the following documents:
+
+* link:FIR/project_guide.adoc[*FIR Project Guide*] - Detailed instructions for working with the Vivado project, including architecture details and timing analysis
+* link:Generated_Signals_Test/generated_signals_test.adoc[*Generated Signals Test Documentation*] - Testing methodology and results for generated test signals
+* link:Audio_Test/audio_test.adoc[*Audio Test Documentation*] - Real-world audio testing procedures and analysis
+
+== References
+
+[bibliography]
+- [[[ref1]]] Maamoun, M., et al.: Efficient FPGA based architecture for high‐order FIR filtering using simultaneous DSP and LUT reduced utilization. IET Circuits Devices Syst. 15(5), 475–484 (2021). https://doi.org/10.1049/cds2.12043
+
+== Authors and Acknowledgments
+
+*Authors:* Matko Marjanac, Niko Šikić +
+*Course:* Embedded Hardware and Embedded Software +
+*Institution:* FIT ČVUT +
+*Academic Year:* 2025/2026
+
+---
+
+_Last updated: January 2026_

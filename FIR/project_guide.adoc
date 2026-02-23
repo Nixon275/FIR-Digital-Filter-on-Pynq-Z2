@@ -1,0 +1,355 @@
+= FIR Filter Project Guide
+:sectnums:
+:imagesdir: ./images
+:icons: font
+:source-highlighter: pygments
+
+== Overview
+
+This document provides a detailed guide to the custom FIR filter IP implementation for the Pynq Z2 board. The design uses a time-multiplexed architecture with reconfigurable coefficients stored in Block RAM (BRAM).
+
+== Architecture
+
+=== Main Structure
+
+The proposed FIR filter architecture is based on a hybrid time-multiplexed approach that efficiently utilizes FPGA resources <<ref1>>. 
+
+The design centers on a large sample shift register that implements the delay branch of the FIR filter. The shift register length equals the filter order—512 to 1024 taps were realized in this implementation. With such high orders, connecting each delay element output to a dedicated DSP with a preloaded coefficient becomes impossible, as the number of required DSPs would exceed available FPGA resources.
+
+Instead, a fixed number of DSP elements (N_DSP) is defined, and the shift register is partitioned into segments called "layers," each containing N_DSP samples. The architecture operates by processing one layer at a time: loading samples from the shift register, fetching the corresponding coefficients from coefficient BRAMs, computing multiplications in parallel across all DSPs, and accumulating results. This process repeats sequentially for each layer (N_LAYERS iterations), spreading the computation across time while maximizing DSP utilization.
+
+.Main Structure of Reconfigurable High-Order FIR Filter
+image::fir_main_structure.png[FIR Main Structure, 600]
+
+The key components are:
+
+* *Sample Shift Register*: Distributed RAM-based shift register holding N_TAPS input samples, partitioned into N_LAYERS segments
+* *DSP Units*: N_DSP parallel multiply-accumulate units processing one layer per time slot
+* *Coefficient BRAM Units*: Individual BRAM for each DSP storing N_LAYERS coefficients
+* *Output Register*: Accumulates partial sums from all DSP units into `m00_data_reg`
+
+=== Design Parameters
+
+.Filter Configuration Parameters
+[cols="1,1,2", options="header"]
+|===
+| Parameter | Default Value | Description
+
+| N_TAPS
+| 512
+| Total number of filter taps
+
+| N_DSP
+| 32
+| Number of DSP slices used
+
+| N_LAYERS
+| 16
+| Number of time-multiplexed layers (N_TAPS / N_DSP)
+
+| INPUT_WIDTH
+| 24 bits
+| Width of input samples
+
+| COEFF_WIDTH
+| 16 bits
+| Width of filter coefficients
+
+| OUTPUT_WIDTH
+| 24 bits
+| Width of output samples
+|===
+
+== Implementation Details
+
+=== IP Creation
+
+The filter is implemented using *Vivado's Tools → Create and Package New IP* wizard with the *Create a new AXI4 peripheral* option. The custom logic is built on top of the AXI4-Stream interface template.
+
+*Why AXI4-Stream?*
+
+* Widely adopted interface standard in embedded systems
+* Native support for communication with Zynq Processing System (PS)
+* Compatibility with Xilinx IP (e.g., Xilinx FIR Compiler uses AXI4-Stream)
+
+The complete IP is located in the `ip_repo/` directory. The top-level module is `FIRip.v`.
+
+=== Reconfigurable Coefficients
+
+Coefficients are stored in external BRAM and loaded into internal coefficient BRAMs during runtime. This design choice enables:
+
+* Real-time filter reconfiguration without FPGA reprogramming
+* Dynamic coefficient updates via Jupyter Notebook
+* Efficient coefficient storage using BRAM resources
+
+The `reset_filter` GPIO signal triggers the coefficient loading sequence, coordinated by the Coefficient Loading State Machine.
+
+=== Module Structure
+
+==== Top Module: FIRip.v
+
+The main filter implementation with the following key sections:
+
+*AXI4-Stream Interfaces:*
+
+* *Slave Interface (s00_axis)*: Receives input samples from data source
+* *Master Interface (m00_axis)*: Outputs filtered samples
+
+*BRAM Port Interface:*
+
+* External BRAM connection for coefficient storage
+* Controlled via `coeff_bram_clk`, `coeff_bram_en`, `coeff_bram_addr`, and `coeff_bram_dout`
+
+*GPIO Control:*
+
+* `reset_filter`: Signal from PS to trigger coefficient reload
+
+==== Coefficient BRAM Module: coeff_bram.v
+
+A simple single-port RAM module with synchronous read, instantiated N_DSP times (once per DSP unit).
+
+.Coefficient BRAM Instantiation
+[source,verilog]
+----
+// Instantiate N_DSP coefficient BRAMs
+generate
+    for (dsp_idx = 0; dsp_idx < N_DSP; dsp_idx = dsp_idx + 1) begin : gen_coeff_brams
+        coeff_bram #(
+            .DEPTH(N_LAYERS),
+            .WIDTH(COEFF_WIDTH),
+            .ADDR_WIDTH(LAYER_W)
+        ) coeff_bram_inst (
+            .clk(m00_axis_aclk),
+            .we(coeff_we[dsp_idx]),
+            .wr_addr(coeff_wr_addr),
+            .rd_addr(coeff_rd_addr),
+            .wr_data(coeff_wr_data),
+            .rd_data(coeff_mux[dsp_idx])
+        );
+    end
+endgenerate
+----
+
+Each DSP unit has its own dedicated BRAM for coefficient storage, allowing independent access during the MAC operations.
+
+=== Key Functional Blocks
+
+==== RESET_FILTER Synchronizer
+
+Synchronizes the asynchronous `reset_filter` signal from the PS GPIO to the filter's clock domain, generating a single-cycle pulse (`reset_filter_pulse`) to safely trigger coefficient reloading without metastability issues.
+
+==== Asynchronous FIFO
+
+Provides clock domain crossing between the input stream (`s00_axis_aclk`) and the filter processing clock (`m00_axis_aclk`). The FIFO uses Gray code pointers for safe synchronization and handles backpressure through the `s00_axis_tready` signal.
+
+==== Coefficient Loading State Machine
+
+Manages the loading of coefficients from external BRAM into the internal coefficient BRAMs. The state machine operates as follows:
+
+.Coefficient Loading States
+[cols="1,3", options="header"]
+|===
+| State | Description
+
+| COEFF_IDLE
+| Waiting for `reset_filter_pulse` trigger
+
+| COEFF_WAIT1/2/3
+| Wait states to ensure BRAM output stability (additional safety margin beyond single-cycle read latency)
+
+| COEFF_LOAD
+| Reads coefficients from external BRAM and writes to internal BRAMs
+
+| COEFF_DONE
+| All coefficients loaded, filter ready for operation
+|===
+
+The wait states provide an additional safety margin beyond the BRAM's single-cycle read latency, ensuring stable data before write operations.
+
+==== Sample Buffer Shift Register
+
+A distributed RAM-based shift register holding N_TAPS input samples. New samples are shifted in during the `FIR_IDLE` state when valid data arrives. The buffer is implemented as:
+
+[source,verilog]
+----
+(* ram_style = "distributed" *) reg signed [INPUT_WIDTH-1:0] sample_buffer [0:N_TAPS-1];
+----
+
+To improve timing closure, additional pipeline stages and fanout protection have been added. The `layer_count` signal is pipelined through a single stage (`layer_pipe`) to reduce fanout. A pre-computed base address (`layer_base_addr`) is calculated using the pipelined layer count. Sample data is pre-loaded one cycle before MAC operations to break critical timing paths:
+
+[source,verilog]
+----
+// Sample data read stage - breaks timing path from address to MAC
+always @(posedge m00_axis_aclk) begin
+    if (m00_rst_sync3_reg) begin
+        for (j = 0; j < N_DSP; j = j + 1) begin
+            sample_data[j] <= 0;
+        end
+    end else if (fir_state == FIR_WAIT3) begin
+        // Register the sample reads one cycle before MAC
+        for (j = 0; j < N_DSP; j = j + 1) begin
+            sample_data[j] <= sample_buffer[layer_base_addr + j];
+        end
+    end
+end
+----
+
+==== Main FIR State Machine
+
+Controls the time-multiplexed FIR filtering operation through the following states:
+
+.FIR Processing States
+[cols="1,3", options="header"]
+|===
+| State | Operation
+
+| FIR_IDLE
+| Waits for coefficients loaded, valid data, and sample consumption
+
+| FIR_WAIT1/2/3
+| Pipeline stages for timing optimization and BRAM latency
+
+| FIR_READ
+| Registers sample data from buffer to break timing paths
+
+| FIR_MAC
+| Multiply-accumulate: `acc = acc + (sample × coeff)` for current layer
+
+| FIR_SUM_PIPE
+| Pipelined summation of partial results from all N_DSP accumulators
+
+| FIR_OUTPUT
+| Outputs final filtered sample with proper scaling and TLAST handling
+|===
+
+The MAC operation is designed to infer DSP48 slices in MACC (Multiply-Accumulate) mode for optimal resource utilization.
+
+==== FIFO Read Control
+
+Manages reading samples from the asynchronous FIFO based on three conditions:
+
+* Coefficients must be loaded (`coeffs_loaded`)
+* Sample consumption status (`sample_consumed`)
+* FIFO empty status
+
+This ensures continuous data flow while preventing buffer overruns and maintaining proper sample ordering.
+
+==== Output Stage
+
+The output stage is controlled by the `output_done` variable, which ensures proper handshaking with the AXI4-Stream master interface. The final sum is scaled and formatted to OUTPUT_WIDTH before transmission. The stage waits for `m00_axis_tready` before releasing the output and returning to `FIR_IDLE`.
+
+== Using the Vivado Project
+
+=== Opening the Project
+
+. Navigate to the `FIR/` directory
+. Open Vivado 2025.1
+. Select *File → Project → Open...*
+. Browse to and select the `.xpr` project file
+
+=== Project Structure
+
+----
+FIR/
+├── base.xpr                   # Vivado project file
+├── ip_repo/                   # Custom IP repository
+│   ├── FIRip.v               # Top-level filter module
+│   └── coeff_bram.v          # Coefficient BRAM module
+├── notebooks/                 # Test notebooks
+│   ├── fir_generated_signals_test.ipynb
+│   └── fir_audio_test.ipynb
+└── constraints/              # Timing and pin constraints
+----
+
+=== Synthesizing and Implementing
+
+. In Vivado, click *Run Synthesis*
+. After synthesis completes, click *Run Implementation*
+. Once implementation finishes, click *Generate Bitstream*
+. Export hardware: *File → Export → Export Hardware* (include bitstream)
+
+=== Exporting for Pynq
+
+After bitstream generation, you need three files for the Pynq board:
+
+* `.bit` - Bitstream file
+* `.hwh` - Hardware handoff file (for pynq overlay)
+* `.tcl` - Timing constraints (optional but recommended)
+
+These files should be copied to the Pynq board's Jupyter Notebook directory (`/home/xilinx/jupyter_notebooks/`).
+
+== Testing
+
+Two Jupyter Notebook test scripts are provided in the `notebooks/` directory:
+
+* link:notebooks/fir_generated_signals_test.ipynb[*Generated Signals Test*] - Validates filter response using synthetic signals (see link:../Generated_Signals_Test/generated_signals_documentation.adoc[documentation])
+
+* link:notebooks/fir_audio_test.ipynb[*Audio Test*] - Real-world testing using audio input via Line In (see link:../Audio_Test/audio_test_documentation.adoc[documentation])
+
+== Timing Analysis
+
+=== Computation Latency
+
+Each sample processing iteration begins by loading a sample from the asynchronous FIFO buffer. Once loaded, the FIR state machine initiates the computation phase.
+
+The operation is controlled by the `layer_count` signal, which determines which portion of the input samples and which set of coefficients are fetched from the coefficient BRAMs for the current layer's calculations.
+
+To meet strict timing requirements, the `layer_count` signal is propagated through a single-stage pipeline (`layer_pipe`). This pipeline was introduced to reduce fanout and shorten combinational paths, improving timing closure and ensuring reliable high-speed operation.
+
+To allow the `layer_count` signal to fully propagate and ensure all dependent logic operates on the correct value, *four wait states* (FIR_WAIT1/2/3 and FIR_READ) were introduced. Following these wait states, a *single-cycle MAC stage* (FIR_MAC) performs the multiply-accumulate operation in each DSP.
+
+This sequence repeats for each processing layer, resulting in *five cycles per layer* (four wait states plus one MAC cycle). Processing across all layers therefore requires *N_LAYERS × 5 cycles*.
+
+After all layers are processed, the design transitions to the *FIR_SUM_PIPE* stage. The outputs of the individual DSPs are accumulated sequentially, one DSP per cycle, requiring *N_DSP cycles*.
+
+Finally, the state machine enters the *FIR_OUTPUT* state, where the final result is placed on the AXI Stream master interface, completing the computation.
+
+=== Timing Formula
+
+The total calculation time per input sample is:
+
+----
+T_calc = 1 (load) + N_LAYERS × 5 + N_DSP + 1 (output)
+----
+
+This latency determines the maximum achievable input sampling frequency:
+
+----
+f_max = f_clk / T_calc
+----
+
+Where `f_clk` is the system clock frequency.
+
+.Example Timing Calculation
+[cols="1,1", options="header"]
+|===
+| Parameter | Value
+
+| System Clock (f_clk)
+| 100 MHz
+
+| N_DSP
+| 32
+
+| N_LAYERS
+| 32
+
+| *T_calc*
+| *1.94 μs* (194 cycles)
+
+| *f_max*
+| *515.46 kHz*
+|===
+
+This maximum sampling frequency significantly exceeds audio-range requirements (up to 48 kHz), validating that the design meets all timing constraints for real-time audio processing applications.
+
+NOTE: Actual implementations may achieve different maximum frequencies depending on FPGA speed grade and synthesis optimization settings. The above example uses conservative estimates based on 100 MHz operation on Zynq-7020.
+
+== References
+
+[bibliography]
+- [[[ref1]]] Maamoun, M., et al.: Efficient FPGA based architecture for high‐order FIR filtering using simultaneous DSP and LUT reduced utilization. IET Circuits Devices Syst. 15(5), 475–484 (2021). https://doi.org/10.1049/cds2.12043
+
+---
+
+_For detailed test procedures and results, refer to the test documentation in the Generated_Signals_Test and Audio_Test directories._

@@ -1,0 +1,262 @@
+= Generated Signals Test Documentation
+:sectnums:
+:imagesdir: ./images
+:icons: font
+:source-highlighter: pygments
+
+== Overview
+
+This document describes the testing methodology and results for the FIR filter implementation using generated test signals. The filters were designed to operate in the audio range with sampling frequencies of 8 kHz and 16 kHz.
+
+== Filter Specifications
+
+=== Design Requirements
+
+The project required implementation of four filter types (low-pass, high-pass, band-pass, and band-stop) at two sampling frequencies (8 kHz and 16 kHz), resulting in *8 filters total*.
+
+All filters were designed to meet the following specifications:
+
+* *Maximum pass-band attenuation (A)*: -3 dB
+* *Minimum stop-band attenuation (B)*: -46 dB
+
+The goal was to achieve stop-band attenuation exceeding -46 dB and pass-band attenuation better than -3 dB.
+
+=== Filter Parameters
+
+.Filter Specifications Table
+[cols="1,2,1,1,1,1,1,1", options="header"]
+|===
+| ID | Type | A | B | f0 (Hz) | f1 (Hz) | f2 (Hz) | f3 (Hz)
+
+| 1
+| Low-pass
+| -3 dB
+| -46 dB
+| 1000
+| 1100
+| -
+| -
+
+| 2
+| High-pass
+| -3 dB
+| -46 dB
+| 900
+| 1000
+| -
+| -
+
+| 3
+| Band-pass
+| -3 dB
+| -46 dB
+| 900
+| 950
+| 1050
+| 1100
+
+| 4
+| Band-stop
+| -3 dB
+| -46 dB
+| 900
+| 950
+| 1050
+| 1100
+|===
+
+==== Frequency Parameter Definitions
+
+* *f0*: Pass-band upper limit (low-pass, band-stop) / Stop-band upper limit (high-pass, band-pass)
+* *f1*: Stop-band lower limit (low-pass, band-stop) / Pass-band lower limit (high-pass, band-pass)
+* *f2*: Stop-band upper limit (band-stop) / Pass-band upper limit (band-pass)
+* *f3*: Pass-band lower limit (band-stop) / Stop-band lower limit (band-pass)
+
+=== Implementation Parameters
+
+For most filters, the following configuration was used:
+
+* *N_TAPS*: 512
+* *N_DSP*: 32
+* *N_LAYERS*: 16
+
+*Exception:* The band-stop filter required higher order to meet the desired specifications:
+
+* *N_TAPS*: 1024
+* *N_DSP*: 32
+* *N_LAYERS*: 32
+
+== Filter Design Process
+
+=== MATLAB Filter Design
+
+All filters were designed using MATLAB's *filterDesigner* tool from the Signal Processing Toolbox™.
+
+Design steps:
+
+. Open filterDesigner in MATLAB
+. Select *FIR Equiripple* method
+. Enter filter specifications (sampling frequency, transition bands, attenuations)
+. Generate filter coefficients
+. Export coefficients as `.fcf` files
+
+=== Coefficient Extraction
+
+Filter coefficients are extracted from the `.fcf` files using the provided Python script.
+
+*Location:* `Generated_Signals_Test/Filters/`
+
+*Contents:*
+
+* `extract.py` - Coefficient extraction script
+* `*.fcf` - Filter coefficient files for all 8 filters
+
+==== Using the Extraction Script
+
+[source,bash]
+----
+cd Generated_Signals_Test/Filters/
+python extract.py
+----
+
+When prompted, enter the coefficient filename:
+
+[source,text]
+----
+Enter .fcf filename: lp_8k.fcf
+----
+
+The script outputs the coefficients in NumPy array format:
+
+[source,python]
+----
+coeff = np.array([...], dtype=float)
+----
+
+Copy this output directly into the Jupyter Notebook for filter testing.
+
+== Jupyter Notebook Testing
+
+The test notebook (`fir_generated_signals_test.ipynb`) validates filter performance using impulse response and frequency characteristic analysis.
+
+=== Key Operations
+
+*Bitstream Loading and DMA Setup:*
+
+The Pynq overlay is loaded from the bitstream file, providing access to the AXI DMA and BRAM controller interfaces.
+
+[source,python]
+----
+base = Overlay("/path/to/bitstream.bit")
+dma = base.axi_dma_0
+bram_ctrl = base.axi_bram_ctrl_0
+----
+
+*BRAM Coefficient Loading:*
+
+Coefficients are converted from floating-point to Q1.15 fixed-point format and written to the external BRAM via memory-mapped I/O.
+
+[source,python]
+----
+# Convert to Q1.15 fixed-point
+coeffs_q15 = np.round(coeffs_float * 32768).astype(np.int32)
+coeffs_q15 = np.clip(coeffs_q15, -32768, 32767)
+
+# Write to BRAM
+for i in range(N_TAPS):
+    coeff_val = int(coeffs_q15[i]) & 0xFFFFFFFF
+    bram_ctrl.write(i * 4, coeff_val)
+----
+
+*GPIO Control for Filter Reset:*
+
+The `reset_filter` GPIO signal triggers coefficient loading from external BRAM into the internal coefficient BRAMs. A pulse on the GPIO initiates the Coefficient Loading State Machine.
+
+[source,python]
+----
+# Trigger coefficient reload via GPIO
+gpio_mmio = pynq.MMIO(GPIO_BASE_ADDR, 0x10000)
+gpio_mmio.write(0x4, 0x00000000)  # Set GPIO to output mode
+gpio_mmio.write(0x0, 0x00000001)  # Pulse high
+time.sleep(0.01)
+gpio_mmio.write(0x0, 0x00000000)  # Pulse low
+----
+
+*Signal Processing and DMA Transfer:*
+
+Test signals (impulse or frequency sweeps) are converted to Q1.23 fixed-point format and transferred via AXI DMA. The filtered output is captured and converted back to floating-point for analysis.
+
+*Plotting and Analysis:*
+
+* *Impulse Response*: Time-domain validation - for an FIR filter, the impulse response equals the filter coefficients
+* *Frequency Response*: Computed via FFT to verify pass-band and stop-band characteristics, compared against software reference (SciPy `signal.lfilter`)
+* Uses `matplotlib` for visualization and `numpy`/`scipy` for signal processing
+
+=== Test Procedure
+
+For each filter type:
+
+. Load coefficients into external BRAM
+. Trigger filter reset via GPIO
+. Generate test signal (impulse)
+. Transfer input via DMA
+. Capture filtered output via DMA
+. Compute frequency response using FFT
+. Plot impulse response and frequency characteristic
+. Compare hardware output against software reference
+. Verify compliance with specifications
+
+== Results
+
+All implemented filters met the design specifications at 8 kHz sampling frequency. At 16 kHz, slight performance degradation was observed due to quantization errors in the Q1.15 coefficient format and potential truncation in the accumulator path. Despite this, all filters remained within acceptable performance bounds.
+
+=== 8 kHz Sampling Frequency Results
+
+.Filter Performance at 8 kHz Sampling
+image::filters_8khz.png[8 kHz Filter Results, 800]
+
+The figure shows frequency responses for all four filter types at 8 kHz sampling:
+
+* Low-pass: Sharp roll-off at 1 kHz cutoff, excellent stop-band rejection
+* High-pass: Clean pass-band above 1 kHz
+* Band-pass: Well-defined pass-band between 950 Hz and 1050 Hz
+* Band-stop: Deep notch between 950 Hz and 1050 Hz
+
+=== 16 kHz Sampling Frequency Results
+
+.Filter Performance at 16 kHz Sampling
+image::filters_16khz.png[16 kHz Filter Results, 800]
+
+At 16 kHz sampling frequency, the filters maintained functional performance with slightly reduced stop-band attenuation compared to 8 kHz operation. This is attributed to:
+
+* *Quantization errors*: Q1.15 fixed-point representation introduces coefficient quantization noise
+* *Accumulator truncation*: Potential bit truncation in the accumulator output path reduces dynamic range
+
+Despite these limitations, all filters achieved the minimum required specifications.
+
+=== Timing and Resource Utilization
+
+The design successfully met all user-specified timing constraints. For detailed timing analysis and FPGA resource utilization, refer to link:../FIR/project_guide.adoc#timing-and-utilization[Timing and Utilization] in the FIR Project Guide.
+
+Key achievements:
+
+* All timing constraints met
+* Efficient resource utilization with time-multiplexed architecture
+* Stable operation at both 8 kHz and 16 kHz sampling rates
+
+== Conclusion
+
+The generated signal tests validate the correct operation of all eight filter implementations. The filters demonstrate:
+
+* Compliance with design specifications (>-46 dB stop-band, <-3 dB pass-band)
+* Sharp transition bands
+* Stable frequency response characteristics
+* Successful real-time coefficient reconfiguration via GPIO and BRAM loading
+
+Performance at 8 kHz sampling frequency exceeded expectations, while 16 kHz operation showed acceptable performance within specification limits despite quantization-related effects.
+
+These results confirm the filter IP is ready for real-world audio signal processing applications.
+
+---
+
+_For real-world audio testing results, see link:../Audio_Test/audio_test_documentation.adoc[Audio Test Documentation]._
